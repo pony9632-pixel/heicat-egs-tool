@@ -15,14 +15,21 @@ EPB 調撥查詢模組 — 連線 EPBrowser ERP，讀取本門市待出貨調撥
 import csv
 import os
 import socket
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
-_DIR = Path(__file__).resolve().parent
+_DIR = Path(__file__).resolve().parent   # EPBReportQuery.java 所在（打包版在 .app 內，唯讀）
+# 編譯出的 .class 要放在可寫的地方；打包版不能寫進 .app 內
+_WORK_DIR = (
+    Path.home() / "Library" / "Application Support" / "黑貓宅急便工具" / "epb"
+    if getattr(sys, "frozen", False) else _DIR
+)
 
 JAVA = "/Library/Java/JavaVirtualMachines/jdk1.8.0_251.jdk/Contents/Home/jre/bin/java"
 JAVAC = "/Library/Java/JavaVirtualMachines/jdk1.8.0_251.jdk/Contents/Home/bin/javac"
-JAVA_CP = f"{_DIR}:/Library/EPBrowser/EPB/Shell/lib/*:/Library/EPBrowser/EPB/Shell/shell.jar"
+JAVA_CP = f"{_WORK_DIR}:/Library/EPBrowser/EPB/Shell/lib/*:/Library/EPBrowser/EPB/Shell/shell.jar"
 
 EPB_HOST = "192.168.1.177"
 EPB_PORT = 8080
@@ -45,12 +52,16 @@ def epb_available() -> bool:
 
 def _compile_java() -> None:
     source = _DIR / "EPBReportQuery.java"
-    target = _DIR / "EPBReportQuery.class"
+    target = _WORK_DIR / "EPBReportQuery.class"
     if target.exists() and target.stat().st_mtime >= source.stat().st_mtime:
         return
+    if _WORK_DIR != _DIR:
+        _WORK_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(source), str(_WORK_DIR / source.name))
+        source = _WORK_DIR / source.name
     proc = subprocess.run(
         [JAVAC, "-cp", JAVA_CP, str(source)],
-        cwd=str(_DIR), text=True, capture_output=True, timeout=30,
+        cwd=str(_WORK_DIR), text=True, capture_output=True, timeout=30,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"EPBReportQuery 編譯失敗：{proc.stderr.strip() or proc.stdout.strip()}")
@@ -68,7 +79,7 @@ def _run_remote(sql: str, timeout: int = 180) -> tuple[list, list]:
             "-cp", JAVA_CP,
             "EPBReportQuery", sql,
         ],
-        cwd=str(_DIR), text=True, capture_output=True, timeout=timeout,
+        cwd=str(_WORK_DIR), text=True, capture_output=True, timeout=timeout,
     )
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout).strip() or "EPB 查詢失敗（無錯誤訊息）")

@@ -42,13 +42,21 @@ else
   gh release create "v$VERSION" --title "v$VERSION" --generate-notes
 fi
 
-# 6. 若有打包好的 .app zip（dist/*.zip），連同 SHA-256 一起上傳，
+# 6. 若有打包好的 .app zip（dist/*.zip，先跑 packaging/build_app.sh 產生；
+#    注意要在改完 VERSION 之後打包，App 內的版號才會是新版），連同 SHA-256 一起上傳，
 #    讓自動更新可以驗證下載檔完整性（找不到 .sha256 的舊版 release 會略過驗證）
 for ZIP in dist/*.zip; do
   [ -e "$ZIP" ] || continue
   shasum -a 256 "$ZIP" | awk '{print $1}' > "$ZIP.sha256"
   gh release upload "v$VERSION" "$ZIP" "$ZIP.sha256"
   echo "✓ 已上傳 $(basename "$ZIP") 與 SHA-256"
+done
+
+# 7. 安裝用的 DMG（同事第一次安裝 App 時下載）；自動更新只認 .zip，不受影響
+for DMG in dist/*.dmg; do
+  [ -e "$DMG" ] || continue
+  gh release upload "v$VERSION" "$DMG"
+  echo "✓ 已上傳 $(basename "$DMG")"
 done
 
 echo ""

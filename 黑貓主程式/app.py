@@ -37,12 +37,12 @@ from order import (generate_template, load_orders, create_orders, TEMPLATE_FIELD
 # .datapath  放在程式旁（不同步）：只記錄「資料庫資料夾在哪」
 # 黑貓資料庫/ 可以放在雲端硬碟（iCloud / Dropbox 等），跨裝置共用
 
-_DATAPATH_FILE    = Path(__file__).parent / ".datapath"
-_DEFAULT_DATA_DIR = (
-    Path.home() / "Library" / "Application Support" / "黑貓宅急便工具"
-    if getattr(sys, "frozen", False)
-    else Path.home() / "黑貓資料庫"
-)
+_FROZEN           = getattr(sys, "frozen", False)   # True = PyInstaller 打包成 .app
+_APP_SUPPORT_DIR  = Path.home() / "Library" / "Application Support" / "黑貓宅急便工具"
+_LEGACY_DATA_DIR  = Path.home() / "黑貓資料庫"       # 源碼版的預設資料夾
+# 打包版不能把 .datapath 寫進 .app 內（會破壞簽章，更新換 bundle 時也會遺失）
+_DATAPATH_FILE    = (_APP_SUPPORT_DIR if _FROZEN else Path(__file__).parent) / ".datapath"
+_DEFAULT_DATA_DIR = _APP_SUPPORT_DIR if _FROZEN else _LEGACY_DATA_DIR
 _APP_DIR          = Path(__file__).parent   # 程式目錄（舊檔案位置）
 
 def get_data_dir() -> Path:
@@ -69,6 +69,15 @@ def set_data_dir(new_path: str):
 
 def _ensure_data_dir():
     """On first run: create the data folder and migrate old files next to the app."""
+    # 從源碼版換成 .app 的使用者：第一次啟動時若舊的預設資料夾（~/黑貓資料庫）已有設定，
+    # 就直接沿用它，不必重填客戶代號與通訊錄。只判斷一次，之後以 .datapath 為準。
+    if _FROZEN and not _DATAPATH_FILE.exists():
+        try:
+            if ((_LEGACY_DATA_DIR / "config.yaml").exists()
+                    and not (_APP_SUPPORT_DIR / "config.yaml").exists()):
+                set_data_dir(str(_LEGACY_DATA_DIR))
+        except Exception:
+            pass
     data_dir = get_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
     # migrate files that used to sit next to the app
@@ -90,14 +99,21 @@ def _cfg_path()              -> Path: return get_data_dir() / "config.yaml"
 def _contacts_path()         -> Path: return get_data_dir() / "contacts.json"
 def _default_contacts_path() -> Path:
     """預設通訊錄隨 app 出貨，不放 data dir，確保每次更新都覆蓋到最新版。"""
-    if getattr(sys, "frozen", False):          # PyInstaller 打包版
+    if _FROZEN:                                # PyInstaller 打包版
+        bundled = Path(getattr(sys, "_MEIPASS", "")) / "default_contacts.json"
+        if bundled.exists():
+            return bundled
         return Path(sys.executable).parent / "default_contacts.json"
     return Path(__file__).parent / "default_contacts.json"  # 開發 / 源碼模式
 def _tracking_path()         -> Path: return get_data_dir() / "tracking.json"
 def _deleted_path()          -> Path: return get_data_dir() / "deleted_obts.json"
 def _epb_log_path()          -> Path: return get_data_dir() / "epb_transfer_log.json"
 
-_DEFAULT_OUTPUT_DIR = str(Path.home() / "黑貓單號")
+# 託運單 PDF 的預設存放處。App 版放桌面「黑貓宅配」，第一次啟動就建好，同事一眼找得到；
+# 源碼版維持原本的 ~/黑貓單號。使用者在「設定」另選資料夾時以設定為準。
+_DEFAULT_OUTPUT_DIR = str(
+    Path.home() / "Desktop" / "黑貓宅配" if _FROZEN else Path.home() / "黑貓單號"
+)
 
 def get_output_dir() -> str:
     """Return the PDF output directory, preferring the user-configured path."""
@@ -110,27 +126,76 @@ def get_output_dir() -> str:
         pass
     return _DEFAULT_OUTPUT_DIR
 
+# 黑貓 API 給的託運單 PDF，內容緊貼 A4 頁面上緣，用 100% 印在黑貓的預印紙上會偏高。
+# 送去列印前把內容整體往下移；數值可在「設定 → 列印設定」調整（0 = 不移動）。
+DEFAULT_PRINT_OFFSET_MM = 10.0
+
+def get_print_offset_mm() -> float:
+    """託運單列印時往下移動的公釐數（負數 = 往上）。"""
+    try:
+        v = load_cfg().get("print_offset_mm")
+        if v is None or v == "":
+            return DEFAULT_PRINT_OFFSET_MM
+        return max(-30.0, min(30.0, float(v)))
+    except Exception:
+        return DEFAULT_PRINT_OFFSET_MM
+
+def pdf_for_print(path: str) -> str:
+    """回傳要送去列印的 PDF 路徑：依設定把內容往下移，另存一份暫存檔，不動原檔。
+
+    失敗時退回原檔，寧可位置偏一點也不要印不出來。
+    """
+    mm = get_print_offset_mm()
+    if not path or abs(mm) < 0.05:
+        return path
+    try:
+        import tempfile
+        from pypdf import PdfReader, PdfWriter, Transformation
+        dy = -mm * 72.0 / 25.4          # PDF 座標 y 軸向上，往下移是負值
+        reader = PdfReader(path)
+        writer = PdfWriter()
+        for src in reader.pages:
+            src.transfer_rotation_to_content()
+            w, h = float(src.mediabox.width), float(src.mediabox.height)
+            page = writer.add_blank_page(width=w, height=h)
+            page.merge_transformed_page(src, Transformation().translate(0, dy))
+        out_dir = Path(tempfile.gettempdir()) / "黑貓宅急便工具-列印"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / Path(path).name
+        with open(out, "wb") as f:
+            writer.write(f)
+        return str(out)
+    except Exception as ex:
+        print(f"[WARN] 列印位置調整失敗，改用原檔：{ex}", file=sys.stderr, flush=True)
+        return path
+
+
 def _append_build_log(msg: str):
     pass
 
 
 VERSION     = "2.6.10"
+_LOG_FILE   = Path.home() / "Library" / "Logs" / "黑貓宅急便工具" / "啟動診斷.log"
 GITHUB_REPO = "pony9632-pixel/heicat-egs-tool"
 
-# ─── Cool Glass palette (Tahoe-inspired) ────────────────────────────────────
-PAPER   = "#EEF1F5"   # 主背景（冷灰藍）
-PAPER2  = "#E5E9EF"   # 次背景
+def _log_hint() -> str:
+    """打包版的診斷紀錄不在程式資料夾，錯誤訊息要講清楚位置。"""
+    return f"\n（位置：{_LOG_FILE}）" if _FROZEN else ""
+
+# ─── 配色：深色側欄 + 淺灰內容區 + 黃色重點 ─────────────────────────────────
+PAPER   = "#F1F2F4"   # 主背景（冷灰藍）
+PAPER2  = "#E8EAED"   # 次背景
 CARD    = "#FFFFFF"   # 卡片
-INK     = "#15171C"   # 主文字（品牌鎖定）
-INK2    = "#3A4150"   # 次要文字
-INK3    = "#5F6878"   # 輔助文字
-MUTED   = "#8B94A4"   # 弱化／提示
-MUTED2  = "#B8BFC9"
-HAIR    = "#DCE1EA"   # 主分隔線
-HAIR2   = "#E7EBF2"   # 次分隔線
-HAIR3   = "#F1F4F8"   # 極淡
-ACCENT  = "#D8352B"   # STUDIO A 品牌紅（鎖定）
-ACCENT2 = "#FBE7E5"   # 淺紅底
+INK     = "#1E1F23"   # 主文字（品牌鎖定）
+INK2    = "#3D4047"   # 次要文字
+INK3    = "#62666F"   # 輔助文字
+MUTED   = "#8C9099"   # 弱化／提示
+MUTED2  = "#B9BCC3"
+HAIR    = "#E1E3E6"   # 主分隔線
+HAIR2   = "#EAECEF"   # 次分隔線
+HAIR3   = "#F3F4F6"   # 極淡
+ACCENT  = "#A66F00"   # 重點文字色（深琥珀，白底上可讀；與黃色重點同色系）
+ACCENT2 = "#FDF3C8"   # 淺黃底
 OK      = "#1F7A52"
 OK2     = "#DCEFE3"
 WARN    = "#9B6919"
@@ -139,12 +204,26 @@ ERR     = "#B5342A"
 ERR2    = "#FBE0DD"
 INFO    = "#2A6FD4"
 INFO2   = "#DEE9F8"
-RAIL    = "#E9EDF3"   # Sidebar 底
-RAIL2   = "#DBE0E8"   # Sidebar hover
-INPUT_BG     = "#F4F6FA"   # Field / Select 背景
-INPUT_BORDER = "#DCE1EA"   # Field border
-SUMMARY_BG   = "#F4F6FA"   # strip / chip 底色
-SEG_BG       = "#E2E7EE"   # Segment 容器底色
+RAIL    = "#E9EBEE"   # Sidebar 底
+RAIL2   = "#DCDFE3"   # Sidebar hover
+INPUT_BG     = "#F6F7F8"   # Field / Select 背景
+INPUT_BORDER = "#E1E3E6"   # Field border
+SUMMARY_BG   = "#F6F7F8"   # strip / chip 底色
+SEG_BG       = "#E6E8EB"   # Segment 容器底色
+# 側欄與視窗頂條（深色）
+SIDE_BG     = "#1E1F23"   # 側欄底
+SIDE_HOVER  = "#2A2C32"   # 滑鼠移過
+SIDE_SEL    = "#34363C"   # 選中的項目／側欄內的卡片
+SIDE_LINE   = "#3A3D44"   # 側欄內的分隔線與邊框
+SIDE_TEXT   = "#FFFFFF"
+SIDE_TEXT2  = "#C3C5CB"
+SIDE_MUTED  = "#8A8D96"
+SIDE_OK     = "#5DCAA5"   # 深色底上的成功色
+# 重點色（黃）：選中的選項、徽章、側欄選中標記
+HILITE       = "#F7C928"
+HILITE_HOVER = "#EDBE1E"
+HILITE_INK   = "#412402"   # 黃底上的文字
+HILITE2      = "#FDF3C8"   # 淺黃底（表格選取列）
 
 import platform
 _IS_MAC = platform.system() == "Darwin"
@@ -460,11 +539,11 @@ def _frame_bg(widget):
 
 # Populate TwButton variant config after color constants are defined
 TwButton._VCFG = {
-    "primary": dict(fg_color=INK,     hover_color="#2A3142",  text_color="#FFFFFF", border_width=0),
+    "primary": dict(fg_color=INK,     hover_color="#34363C",  text_color="#FFFFFF", border_width=0),
     "ghost":   dict(fg_color="transparent", hover_color=RAIL, text_color=INK2,      border_width=0),
     "danger":  dict(fg_color=CARD,    hover_color=ERR2,       text_color=ERR,       border_color="#F2D6D3", border_width=1),
-    "accent":  dict(fg_color=ACCENT2, hover_color="#F5D3D0",  text_color=ACCENT,    border_width=0),
-    "default": dict(fg_color=CARD,    hover_color="#F4F6FA",  text_color=INK,       border_color=HAIR,      border_width=1),
+    "accent":  dict(fg_color=ACCENT2, hover_color="#F9E79F",  text_color=ACCENT,    border_width=0),
+    "default": dict(fg_color=CARD,    hover_color="#F6F7F8",  text_color=INK,       border_color=HAIR,      border_width=1),
 }
 
 
@@ -488,7 +567,7 @@ class Card(ctk.CTkFrame):
 class Segment(tk.Frame):
     """Pill-style single-select segmented control.
 
-    Selected pill = white (CARD) floating on SEG_BG container.
+    選中的選項是黃色（HILITE），其餘與容器底色 SEG_BG 相同。
     """
 
     def __init__(self, parent, options: list, selected: str = "",
@@ -515,7 +594,7 @@ class Segment(tk.Frame):
             btn = ctk.CTkButton(
                 self._container, text=opt,
                 font=(FONT_FAMILY, _sz(12), "normal"),
-                fg_color=SEG_BG, hover_color="#D8DDE5",
+                fg_color=SEG_BG, hover_color="#DADDE1",
                 text_color=INK3, border_width=0,
                 corner_radius=button_radius, height=height,
                 command=lambda o=opt: self._select(o),
@@ -536,11 +615,11 @@ class Segment(tk.Frame):
         for opt, btn in self._btns.items():
             sel = (opt == self._val)
             btn.configure(
-                fg_color=CARD if sel else SEG_BG,
-                text_color=INK if sel else INK3,
+                fg_color=HILITE if sel else SEG_BG,
+                hover_color=HILITE_HOVER if sel else "#DADDE1",
+                text_color=HILITE_INK if sel else INK3,
                 font=(FONT_FAMILY, _sz(12), "bold" if sel else "normal"),
-                border_width=1 if sel else 0,
-                border_color=HAIR,
+                border_width=0,
             )
 
     def get(self) -> str:
@@ -615,11 +694,114 @@ class FieldEntry(tk.Frame):
         self._entry.focus()
 
 
+class LineIcon(tk.Canvas):
+    """自己畫的單色線條圖示（20×20）。
+
+    不用 emoji 或文字符號：那些的大小、粗細、顏色各不相同，也不能跟著配色變色。
+    用 configure(fg=...) 換顏色、configure(bg=...) 換底色，用法和 tk.Label 一樣。
+    """
+
+    SIZE = 20
+
+    def __init__(self, master, name, bg, color, **kw):
+        super().__init__(master, width=self.SIZE, height=self.SIZE, bg=bg,
+                         highlightthickness=0, bd=0, **kw)
+        self._color = color
+        getattr(self, f"_draw_{name}", self._draw_dot)()
+
+    def configure(self, cnf=None, **kw):
+        fg = kw.pop("fg", None)
+        if fg is not None:
+            self._color = fg
+            self.itemconfigure("f", fill=fg)
+            self.itemconfigure("o", outline=fg)
+        if "bg" in kw:
+            self.itemconfigure("k", fill=kw["bg"])   # 用底色挖空的部分要跟著底色變
+        if cnf or kw:
+            return super().configure(cnf, **kw)
+
+    config = configure
+
+    # ── 繪圖基本元件 ──
+    def _line(self, *pts, w=1.6):
+        self.create_line(*pts, fill=self._color, width=w, capstyle="round",
+                         joinstyle="round", tags="f")
+
+    def _rect(self, x0, y0, x1, y1, w=1.6):
+        self._line(x0, y0, x1, y0, x1, y1, x0, y1, x0, y0, w=w)
+
+    def _ring(self, cx, cy, r, w=1.6):
+        self.create_oval(cx - r, cy - r, cx + r, cy + r, outline=self._color,
+                         width=w, tags="o")
+
+    def _dot(self, cx, cy, r):
+        self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=self._color,
+                         outline=self._color, width=0, tags=("f", "o"))
+
+    def _arc(self, x0, y0, x1, y1, start, extent, w=1.6):
+        self.create_arc(x0, y0, x1, y1, start=start, extent=extent, style="arc",
+                        outline=self._color, width=w, tags="o")
+
+    # ── 各個圖示 ──
+    def _draw_dot(self):
+        self._dot(10, 10, 2)
+
+    def _draw_single(self):          # 建立寄件單：紙 + 筆
+        self._line(9, 4, 4, 4, 4, 16, 16, 16, 16, 11)
+        self._line(8, 12, 9, 9, 15, 3, 17, 5, 11, 11, 8, 12)
+
+    def _draw_batch(self):           # 多筆建單：清單
+        for y in (5, 10, 15):
+            self._dot(4, y, 1.2)
+            self._line(8, y, 17, y)
+
+    def _draw_epb_transfer(self):    # 調撥：左右對調箭頭
+        self._line(3, 7, 17, 7)
+        self._line(13, 3, 17, 7, 13, 11)
+        self._line(17, 14, 3, 14)
+        self._line(7, 10, 3, 14, 7, 18)
+
+    def _draw_print_queue(self):     # 待列印：印表機
+        self._line(6, 8, 6, 3, 14, 3, 14, 8)
+        self._line(6, 14, 3, 14, 3, 8, 17, 8, 17, 14, 14, 14)
+        self._rect(6, 12, 14, 17)
+
+    def _draw_tracking(self):        # 貨運查詢：貨車
+        self._line(2, 14, 2, 5, 11, 5, 11, 14)
+        self._line(11, 8, 15, 8, 18, 11, 18, 14)
+        self._line(8, 14, 12, 14)
+        self._ring(5.5, 14.5, 2)
+        self._ring(14.5, 14.5, 2)
+
+    def _draw_freight(self):         # 費用查詢：卡片
+        self._rect(2, 5, 18, 15)
+        self._line(2, 9, 18, 9)
+        self._line(5, 12, 8, 12)
+
+    def _draw_contacts(self):        # 通訊錄：人像
+        self._ring(10, 7, 3.2)
+        self._arc(4, 12, 16, 24, 0, 180)
+
+    def _draw_settings(self):        # 設定：調整滑桿
+        for y, x in ((5, 13), (10, 7), (15, 12)):
+            self._line(3, y, 17, y)
+            self.create_oval(x - 2, y - 2, x + 2, y + 2, fill=self["bg"],
+                             outline=self._color, width=1.6, tags=("o", "k"))
+
+    def _draw_search(self):          # 搜尋：放大鏡
+        self._ring(8.5, 8.5, 5)
+        self._line(12.5, 12.5, 17, 17)
+
+    def _draw_lock(self):            # 驗證：鎖
+        self._rect(5, 9, 15, 17)
+        self._arc(7, 4, 13, 14, 0, 180)
+
+
 class Kicker(tk.Label):
     """Uppercase eyebrow label."""
-    def __init__(self, master, text, color=ACCENT, **kw):
+    def __init__(self, master, text, color=None, **kw):
         super().__init__(master, text=text.upper(), font=F_KICKER,
-                         fg=color, bg=_frame_bg(master), **kw)
+                         fg=color or INK3, bg=_frame_bg(master), **kw)
 
 
 class Hairline(tk.Frame):
@@ -838,6 +1020,46 @@ def _install_wheel_support(app):
     _wheel_diag_write("wheel support installed (bind_all; page canvas only, native handles tree/text/list)")
 
 
+# ─── 打包版（.app）自動更新 ──────────────────────────────────────────────────
+
+def replace_app_bundle(zip_path, app_bundle):
+    """用 zip 內的 .app 換掉 app_bundle；失敗時保留原本的 .app 並丟出例外。"""
+    import shutil, tempfile
+    app_bundle = Path(app_bundle)
+    new_path = app_bundle.with_suffix(".app.new")
+    backup   = app_bundle.with_suffix(".app.bak")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 一定要用 ditto：Python 的 zipfile 不保留符號連結與執行權限，
+        # PyInstaller 的 .app 內有大量符號連結，用 zipfile 解出來會打不開
+        proc = subprocess.run(["ditto", "-x", "-k", str(zip_path), tmpdir],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"更新檔解壓失敗：{proc.stderr.strip()}")
+        new_app = next(
+            (p for p in sorted(Path(tmpdir).rglob("*.app"))
+             if p.is_dir() and (p / "Contents" / "MacOS").is_dir()),
+            None,
+        )
+        if new_app is None:
+            raise RuntimeError("更新檔內找不到 .app")
+        for leftover in (new_path, backup):
+            if leftover.exists():
+                shutil.rmtree(str(leftover))
+        # 先複製到 .app 旁邊（同一 volume），之後兩次 rename 就能完成替換
+        shutil.copytree(str(new_app), str(new_path), symlinks=True)
+    app_bundle.rename(backup)
+    try:
+        new_path.rename(app_bundle)
+    except Exception:
+        # 換不上新版時把舊版救回來，不能留下沒有主程式的狀態
+        backup.rename(app_bundle)
+        raise
+    shutil.rmtree(str(backup), ignore_errors=True)
+    # 清除 quarantine，避免 macOS Gatekeeper 擋住更新後的 .app
+    subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(app_bundle)],
+                   capture_output=True)
+
+
 # ─── main window ─────────────────────────────────────────────────────────────
 
 def _ensure_launcher_executable():
@@ -930,13 +1152,13 @@ class App(SafeAfterMixin, tk.Tk):
         try:
             if hasattr(self, "_splash") and self._splash.winfo_exists():
                 self._splash_lbl.config(
-                    text=f"啟動失敗：{msg}\n請把「啟動診斷.log」傳給維護者。"
+                    text=f"啟動失敗：{msg}\n請把「啟動診斷.log」傳給維護者。{_log_hint()}"
                 )
                 return
         except Exception:
             pass
         try:
-            messagebox.showerror("黑貓工具啟動失敗", f"{msg}\n\n請把「啟動診斷.log」傳給維護者。")
+            messagebox.showerror("黑貓工具啟動失敗", f"{msg}\n\n請把「啟動診斷.log」傳給維護者。{_log_hint()}")
         except Exception:
             pass
 
@@ -1039,33 +1261,7 @@ class App(SafeAfterMixin, tk.Tk):
                 if frozen:
                     # frozen .app：覆蓋整個 .app bundle
                     app_bundle = Path(sys.executable).parent.parent.parent
-                    with tempfile.TemporaryDirectory() as tmpdir:
-                        with zipfile.ZipFile(temp_zip, "r") as z:
-                            z.extractall(tmpdir)
-                        new_app = next(
-                            (p for p in Path(tmpdir).rglob("*.app") if p.is_dir()),
-                            None,
-                        )
-                        if new_app is None:
-                            raise RuntimeError("更新檔內找不到 .app")
-                        # 先備份再替換（確保同一 volume，可以原子 rename）
-                        backup = app_bundle.with_suffix(".app.bak")
-                        if backup.exists():
-                            shutil.rmtree(str(backup))
-                        shutil.copytree(str(new_app), str(app_bundle.with_suffix(".app.new")))
-                        app_bundle.rename(backup)
-                        try:
-                            app_bundle.with_suffix(".app.new").rename(app_bundle)
-                        except Exception:
-                            # 換不回新版時把舊版救回來，不能留下沒有主程式的狀態
-                            backup.rename(app_bundle)
-                            raise
-                        shutil.rmtree(str(backup), ignore_errors=True)
-                    # 清除 quarantine，避免 macOS Gatekeeper 擋住更新後的 .app
-                    subprocess.run(
-                        ["xattr", "-dr", "com.apple.quarantine", str(app_bundle)],
-                        capture_output=True,
-                    )
+                    replace_app_bundle(temp_zip, app_bundle)
                 else:
                     # 源碼模式：覆蓋程式目錄，保留用戶資料
                     dst_root = Path(__file__).parent.parent
@@ -1164,25 +1360,25 @@ class App(SafeAfterMixin, tk.Tk):
             relief="flat", borderwidth=0, padding=(8, 8))
         style.map("Tw.Treeview.Heading", background=[("active", PAPER)])
         style.map("Tw.Treeview",
-            background=[("selected", ACCENT2)],
+            background=[("selected", HILITE2)],
             foreground=[("selected", INK)])
 
         style.configure("Tw.Vertical.TScrollbar",
-            background="#2C2C2C", troughcolor="#E8E3D8", bordercolor=PAPER,
-            arrowcolor="#2C2C2C", lightcolor="#2C2C2C", darkcolor="#1A1A1A",
+            background="#C3C6CC", troughcolor=PAPER, bordercolor=PAPER,
+            arrowcolor="#8C9099", lightcolor="#C3C6CC", darkcolor="#C3C6CC",
             gripcount=0, relief="flat")
         style.map("Tw.Vertical.TScrollbar",
-            background=[("active", "#111111"), ("pressed", "#000000")])
+            background=[("active", "#A4A8B0"), ("pressed", "#8C9099")])
 
         # mac copy/paste
         self._install_mac_clipboard()
 
         # ── Window chrome — centred title bar ────────────────────────────────
-        chrome = tk.Frame(self, bg=RAIL, height=36)
+        chrome = tk.Frame(self, bg=SIDE_BG, height=36)
         chrome.pack(fill="x")
         chrome.pack_propagate(False)
         tk.Label(chrome, text="STUDIO A · 黑貓宅急便工具",
-                 bg=RAIL, fg=INK2, font=(FONT_FAMILY, _sz(11), "bold")).place(
+                 bg=SIDE_BG, fg=SIDE_TEXT2, font=(FONT_FAMILY, _sz(11), "bold")).place(
                  relx=0.5, rely=0.5, anchor="center")
 
         # ── Body — sidebar + right column ────────────────────────────────────
@@ -1191,8 +1387,6 @@ class App(SafeAfterMixin, tk.Tk):
 
         self.sidebar = Sidebar(body, self)
         self.sidebar.pack(side="left", fill="y")
-
-        tk.Frame(body, bg=HAIR, width=1).pack(side="left", fill="y")
 
         right = tk.Frame(body, bg=PAPER)
         right.pack(side="left", fill="both", expand=True)
@@ -1221,7 +1415,9 @@ class App(SafeAfterMixin, tk.Tk):
         for v in self.views.values():
             v.place(relx=0, rely=0, relwidth=1, relheight=1)
 
-        self.show_view("single")
+        # 啟動參數 --view=<分頁代號> 可指定一開始顯示的分頁（維護時截圖檢查畫面用）
+        _start = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--view=")), "single")
+        self.show_view(_start if _start in _VIEW_NAMES else "single")
         # ⌘1~8 導覽捷徑改由 _keycode_guard 處理（支援注音 IME）
         # 隱藏快捷鍵：EPB 進階功能解鎖／鎖定入口（不顯示在任何 UI 上）
         self.bind_all("<Command-Option-e>", lambda e: self._open_epb_unlock_dialog())
@@ -1752,64 +1948,64 @@ def _load_logo(px: int = 36):
 # ─── sidebar ─────────────────────────────────────────────────────────────────
 
 _NAV_ITEMS = [
-    ("single",        "建立寄件單",   "1", "📤"),
-    ("batch",         "多筆建單",     "2", "☰"),
-    ("epb_transfer",  "EPB 調撥",     "3", "📦"),
-    ("print_queue",   "待列印貨運單", "4", "🖨"),
-    ("tracking",      "貨運查詢",     "5", "⊙"),
-    ("freight",       "費用查詢",     "6", "💳"),
-    ("contacts",      "通訊錄",       "7", "⊞"),
-    ("settings",      "設定",         "8", "⚙"),
+    ("single",        "建立寄件單",   "1", "single"),
+    ("batch",         "多筆建單",     "2", "batch"),
+    ("epb_transfer",  "EPB 調撥",     "3", "epb_transfer"),
+    ("print_queue",   "待列印貨運單", "4", "print_queue"),
+    ("tracking",      "貨運查詢",     "5", "tracking"),
+    ("freight",       "費用查詢",     "6", "freight"),
+    ("contacts",      "通訊錄",       "7", "contacts"),
+    ("settings",      "設定",         "8", "settings"),
 ]
 
 class Sidebar(SafeAfterMixin, tk.Frame):
     def __init__(self, master, app):
-        super().__init__(master, bg=RAIL, width=234)
+        super().__init__(master, bg=SIDE_BG, width=234)
         self.pack_propagate(False)
         self.app = app
         self._items = {}
 
         # ── brand ──────────────────────────────────────────────────────────
-        brand = tk.Frame(self, bg=RAIL)
+        brand = tk.Frame(self, bg=SIDE_BG)
         brand.pack(fill="x", padx=16, pady=(18, 14))
-        tk.Frame(brand, bg=RAIL, width=1).pack(side="left")  # spacer
+        tk.Frame(brand, bg=SIDE_BG, width=1).pack(side="left")  # spacer
 
         # Logo circle
         self._logo_img = _load_logo(32)
-        logo_c = tk.Canvas(brand, width=40, height=40, bg=RAIL, highlightthickness=0)
+        logo_c = tk.Canvas(brand, width=40, height=40, bg=SIDE_BG, highlightthickness=0)
         logo_c.pack(side="left", padx=(0, 10))
-        logo_c.create_oval(1, 1, 39, 39, fill=CARD, outline=HAIR, width=1)
+        logo_c.create_oval(1, 1, 39, 39, fill="#FFFFFF", outline=SIDE_LINE, width=1)
         if self._logo_img:
             logo_c.create_image(20, 20, image=self._logo_img)
         else:
-            logo_c.create_rectangle(12, 12, 28, 28, fill=INK, outline=INK)
+            logo_c.create_rectangle(12, 12, 28, 28, fill="#1E1F23", outline="#1E1F23")
 
-        info = tk.Frame(brand, bg=RAIL)
+        info = tk.Frame(brand, bg=SIDE_BG)
         info.pack(side="left")
         tk.Label(info, text="STUDIO A",
                  font=(FONT_FAMILY, _sz(12), "bold"),
-                 bg=RAIL, fg=INK).pack(anchor="w")
+                 bg=SIDE_BG, fg=SIDE_TEXT).pack(anchor="w")
         tk.Label(info, text="黑貓宅急便工具",
                  font=(FONT_FAMILY, _sz(9)),
-                 bg=RAIL, fg=INK3).pack(anchor="w")
+                 bg=SIDE_BG, fg=SIDE_MUTED).pack(anchor="w")
 
-        tk.Frame(self, bg=HAIR2, height=1).pack(fill="x")
+        tk.Frame(self, bg=SIDE_LINE, height=1).pack(fill="x")
 
         # ── ⌘K search placeholder ─────────────────────────────────────────
-        srch = tk.Frame(self, bg=RAIL)
+        srch = tk.Frame(self, bg=SIDE_BG)
         srch.pack(fill="x", padx=12, pady=(10, 6))
-        srch_inner = ctk.CTkFrame(srch, fg_color=CARD, corner_radius=8,
-                                  border_width=1, border_color=HAIR)
+        srch_inner = ctk.CTkFrame(srch, fg_color=SIDE_SEL, corner_radius=8,
+                                  border_width=1, border_color=SIDE_LINE)
         srch_inner.pack(fill="x")
-        tk.Label(srch_inner, text="🔍", bg=CARD, fg=MUTED,
-                 font=(FONT_FAMILY, _sz(10))).pack(side="left", padx=(6, 4), pady=6)
-        tk.Label(srch_inner, text="快速指令…", bg=CARD, fg=MUTED,
+        LineIcon(srch_inner, "search", bg=SIDE_SEL, color=SIDE_MUTED).pack(
+            side="left", padx=(8, 4), pady=6)
+        tk.Label(srch_inner, text="快速指令…", bg=SIDE_SEL, fg=SIDE_MUTED,
                  font=(FONT_FAMILY, _sz(11)), anchor="w").pack(side="left", fill="x", expand=True)
-        tk.Label(srch_inner, text="⌘K", bg=CARD, fg=MUTED2,
+        tk.Label(srch_inner, text="⌘K", bg=SIDE_SEL, fg=SIDE_MUTED,
                  font=(MONO_FAMILY, _sz(9))).pack(side="right", padx=(0, 6))
 
         # ── nav ────────────────────────────────────────────────────────────
-        nav = tk.Frame(self, bg=RAIL)
+        nav = tk.Frame(self, bg=SIDE_BG)
         nav.pack(fill="x", padx=8, pady=4)
         for key, label, kbd, icon in _NAV_ITEMS:
             self._items[key] = NavItem(nav, label, kbd, icon,
@@ -1821,30 +2017,30 @@ class Sidebar(SafeAfterMixin, tk.Frame):
 
         # 契客專區登入按鈕（設定下方）
         self._web_login_btn = tk.Label(
-            nav, text="🔐 驗證碼確認（契客專區）",
-            font=(FONT_FAMILY, _sz(11)), bg=RAIL2, fg=INK2,
+            nav, text="驗證碼確認（契客專區）",
+            font=(FONT_FAMILY, _sz(11)), bg=SIDE_HOVER, fg=SIDE_TEXT2,
             cursor="hand2", padx=12, pady=7, anchor="w",
             relief="flat")
         self._web_login_btn.pack(fill="x", pady=(6, 1))
         self._web_login_btn.bind("<Button-1>", lambda e: self._do_web_login())
         self._web_login_btn.bind("<Enter>",
-            lambda e: self._web_login_btn.config(bg=RAIL, fg=INK))
+            lambda e: self._web_login_btn.config(bg=SIDE_BG, fg=SIDE_TEXT))
         self._web_login_btn.bind("<Leave>",
-            lambda e: self._web_login_btn.config(bg=RAIL2, fg=INK2))
+            lambda e: self._web_login_btn.config(bg=SIDE_HOVER, fg=SIDE_TEXT2))
 
         # spacer
-        tk.Frame(self, bg=RAIL).pack(fill="both", expand=True)
+        tk.Frame(self, bg=SIDE_BG).pack(fill="both", expand=True)
 
         # ── sender card ────────────────────────────────────────────────────
-        self.sender_card = tk.Frame(self, bg=RAIL)
+        self.sender_card = tk.Frame(self, bg=SIDE_BG)
         self.sender_card.pack(fill="x", padx=10, pady=10)
         self._render_sender()
 
         # version line
-        ver_row = tk.Frame(self, bg=RAIL)
+        ver_row = tk.Frame(self, bg=SIDE_BG)
         ver_row.pack(fill="x", padx=16, pady=(0, 10))
         tk.Label(ver_row, text=f"v{VERSION}",
-                 font=(MONO_FAMILY, _sz(9)), bg=RAIL, fg=MUTED).pack(side="left")
+                 font=(MONO_FAMILY, _sz(9)), bg=SIDE_BG, fg=SIDE_MUTED).pack(side="left")
 
     def _render_sender(self):
         for w in self.sender_card.winfo_children():
@@ -1853,16 +2049,16 @@ class Sidebar(SafeAfterMixin, tk.Frame):
         sender = cfg.get("sender") or {}
         has_token = bool(cfg.get("api_token") and cfg.get("username"))
 
-        wrap = ctk.CTkFrame(self.sender_card, fg_color=CARD, corner_radius=10,
-                            border_width=1, border_color=HAIR)
+        wrap = ctk.CTkFrame(self.sender_card, fg_color=SIDE_SEL, corner_radius=10,
+                            border_width=1, border_color=SIDE_LINE)
         wrap.pack(fill="x")
-        inner = tk.Frame(wrap, bg=CARD)
+        inner = tk.Frame(wrap, bg=SIDE_SEL)
         inner.pack(fill="x", padx=12, pady=10)
 
         # header row
-        hrow = tk.Frame(inner, bg=CARD)
+        hrow = tk.Frame(inner, bg=SIDE_SEL)
         hrow.pack(fill="x", pady=(0, 6))
-        Kicker(hrow, "寄件人").pack(side="left")
+        Kicker(hrow, "寄件人", color=SIDE_MUTED).pack(side="left")
         # status pill
         pill = tk.Frame(hrow, bg=OK2)
         pill.pack(side="right")
@@ -1876,12 +2072,12 @@ class Sidebar(SafeAfterMixin, tk.Frame):
         tk.Label(inner,
                  text=sender.get("name") or "（未設定）",
                  font=(FONT_FAMILY, _sz(12), "bold"),
-                 bg=CARD, fg=INK, wraplength=180, justify="left",
+                 bg=SIDE_SEL, fg=SIDE_TEXT, wraplength=180, justify="left",
                  anchor="w").pack(fill="x", pady=(0, 2))
         tk.Label(inner,
                  text=sender.get("address") or "請至設定頁填寫",
                  font=(FONT_FAMILY, _sz(9)),
-                 bg=CARD, fg=INK3, wraplength=180, justify="left",
+                 bg=SIDE_SEL, fg=SIDE_MUTED, wraplength=180, justify="left",
                  anchor="w").pack(fill="x")
 
     def set_active(self, key):
@@ -1916,7 +2112,7 @@ class Sidebar(SafeAfterMixin, tk.Frame):
             messagebox.showwarning("尚未設定",
                 "請先到「設定」頁填入客戶代號與密碼後儲存，再登入。")
             return
-        self._web_login_btn.config(text="⏳ 載入驗證碼中…", fg=MUTED)
+        self._web_login_btn.config(text="… 載入驗證碼中", fg=SIDE_MUTED)
         self.app._web = TakkyubinWebClient()
 
         def fetch():
@@ -1926,11 +2122,11 @@ class Sidebar(SafeAfterMixin, tk.Frame):
             except Exception as ex:
                 self.app._web = None
                 self.after(0, lambda: self._web_login_btn.config(
-                    text="🔐 驗證碼確認（契客專區）", fg=INK2))
+                    text="驗證碼確認（契客專區）", fg=SIDE_TEXT2))
         import threading; threading.Thread(target=fetch, daemon=True).start()
 
     def _show_web_captcha(self, tokens, img_bytes, username, password):
-        self._web_login_btn.config(text="🔐 驗證碼確認（契客專區）", fg=INK2)
+        self._web_login_btn.config(text="驗證碼確認（契客專區）", fg=SIDE_TEXT2)
         dlg = tk.Toplevel(self)
         dlg.title("驗證碼登入")
         dlg.resizable(False, False)
@@ -1971,7 +2167,7 @@ class Sidebar(SafeAfterMixin, tk.Frame):
                     if ok:
                         self.after(0, dlg.destroy)
                         self.after(0, lambda: self._web_login_btn.config(
-                            text="✓ 已登入契客專區", fg=OK))
+                            text="✓ 已登入契客專區", fg=SIDE_OK))
                     else:
                         self.app._web = None
                         self.after(0, lambda: msg_lbl.config(
@@ -1996,33 +2192,34 @@ class Sidebar(SafeAfterMixin, tk.Frame):
 
 
 class NavItem(tk.Frame):
-    """Sidebar nav row. Active state shows a white pill floating on the RAIL bg."""
+    """側欄導覽列。選中時底色變亮、左側出現黃色標記、圖示變黃。"""
     def __init__(self, master, label, kbd, icon, on_click):
-        # outer frame stays RAIL — provides the 4px horizontal "pill margin"
-        super().__init__(master, bg=RAIL, padx=6, pady=2)
+        # outer frame stays SIDE_BG — provides the 4px horizontal "pill margin"
+        super().__init__(master, bg=SIDE_BG, padx=6, pady=2)
         self._active = False
         self._on_click = on_click
-        # inner pill: HAIR border when active, RAIL otherwise
-        self._pill_border = tk.Frame(self, bg=RAIL)
+        # inner pill: SIDE_LINE border when active, SIDE_BG otherwise
+        self._pill_border = tk.Frame(self, bg=SIDE_BG)
         self._pill_border.pack(fill="x")
-        self.inner = tk.Frame(self._pill_border, bg=RAIL)
+        self.inner = tk.Frame(self._pill_border, bg=SIDE_BG)
         self.inner.pack(fill="x", padx=1, pady=1)
+        # 選中標記：左側黃色直條（未選中時與底色相同）
+        self._bar = tk.Frame(self.inner, width=3, bg=SIDE_BG)
+        self._bar.pack(side="left", fill="y")
         # icon
-        self.icn = tk.Label(self.inner, text=icon,
-                            font=(FONT_FAMILY, _sz(13)), bg=RAIL, fg=MUTED,
-                            width=2, padx=2, pady=6)
-        self.icn.pack(side="left", padx=(6, 0))
+        self.icn = LineIcon(self.inner, icon, bg=SIDE_BG, color=SIDE_MUTED)
+        self.icn.pack(side="left", padx=(9, 3), pady=7)
         self.lbl = tk.Label(self.inner, text=label, font=F_NAV,
-                            bg=RAIL, fg=INK2, anchor="w", pady=6)
+                            bg=SIDE_BG, fg=SIDE_TEXT2, anchor="w", pady=6)
         self.lbl.pack(side="left", fill="x", expand=True, padx=4)
         self.kbd = tk.Label(self.inner, text=f"⌘{kbd}",
                             font=(MONO_FAMILY, _sz(10)),
-                            bg=RAIL, fg=MUTED, padx=8)
+                            bg=SIDE_BG, fg=SIDE_MUTED, padx=8)
         self.kbd.pack(side="right")
         # badge (hidden by default, shown when count > 0)
         self.badge_lbl = tk.Label(self.inner, text="",
                                   font=(MONO_FAMILY, _sz(10), "bold"),
-                                  bg=ACCENT, fg="#FFFFFF",
+                                  bg=HILITE, fg=HILITE_INK,
                                   padx=5, pady=1, relief="flat", borderwidth=0)
         for w in (self._pill_border, self.inner, self.icn, self.lbl, self.kbd):
             w.bind("<Button-1>", lambda e: self._on_click())
@@ -2049,29 +2246,33 @@ class NavItem(tk.Frame):
     def _hover(self, e):
         if self._active: return
         for w in self._all():
-            w.configure(bg=RAIL2)
+            w.configure(bg=SIDE_HOVER)
+        self._bar.configure(bg=SIDE_HOVER)
 
     def _unhover(self, e):
         if self._active: return
         for w in self._all():
-            w.configure(bg=RAIL)
+            w.configure(bg=SIDE_BG)
+        self._bar.configure(bg=SIDE_BG)
 
     def set_active(self, on):
         self._active = on
         if on:
-            # white pill floating: HAIR border frame + CARD inner
-            self._pill_border.configure(bg=HAIR)
-            self.inner.configure(bg=CARD)
-            self.icn.configure(bg=CARD, fg=ACCENT)
-            self.lbl.configure(bg=CARD, fg=INK,
+            # white pill floating: SIDE_LINE border frame + SIDE_SEL inner
+            self._pill_border.configure(bg=SIDE_SEL)
+            self.inner.configure(bg=SIDE_SEL)
+            self._bar.configure(bg=HILITE)
+            self.icn.configure(bg=SIDE_SEL, fg=HILITE)
+            self.lbl.configure(bg=SIDE_SEL, fg=SIDE_TEXT,
                                font=(FONT_FAMILY, _sz(13), "bold"))
-            self.kbd.configure(bg=CARD, fg=MUTED)
+            self.kbd.configure(bg=SIDE_SEL, fg=SIDE_MUTED)
         else:
             for w in self._all():
-                w.configure(bg=RAIL)
-            self.lbl.configure(fg=INK2, font=F_NAV)
-            self.icn.configure(fg=MUTED)
-            self.kbd.configure(fg=MUTED)
+                w.configure(bg=SIDE_BG)
+            self._bar.configure(bg=SIDE_BG)
+            self.lbl.configure(fg=SIDE_TEXT2, font=F_NAV)
+            self.icn.configure(fg=SIDE_MUTED)
+            self.kbd.configure(fg=SIDE_MUTED)
 
 
 # ─── top bar ─────────────────────────────────────────────────────────────────
@@ -2160,7 +2361,7 @@ class TopBar(tk.Frame):
 class SectionHeader(tk.Frame):
     def __init__(self, master, kicker, title, **kw):
         super().__init__(master, bg=_frame_bg(master))
-        Kicker(self, kicker, color=ACCENT).pack(anchor="w")
+        Kicker(self, kicker).pack(anchor="w")
         tk.Label(self, text=title, font=F_TITLE,
                  bg=_frame_bg(master), fg=INK).pack(anchor="w", pady=(2, 0))
 
@@ -2533,12 +2734,12 @@ class SingleOrderView(SafeAfterMixin, tk.Frame):
             for bval, btn in btn_map.items():
                 sel = (bval == val)
                 btn.configure(
-                    fg_color=CARD if sel else SEG_BG,
-                    text_color=INK if sel else INK3,
+                    fg_color=HILITE if sel else SEG_BG,
+                    text_color=HILITE_INK if sel else INK3,
                     font=(FONT_FAMILY, _sz(13), "bold" if sel else "normal"),
-                    border_width=1 if sel else 0,
+                    border_width=0,
                     border_color=HAIR,
-                    hover_color=HAIR2 if sel else "#D8DDE5",
+                    hover_color=HILITE_HOVER if sel else "#DADDE1",
                 )
             if on_change:
                 on_change(val)
@@ -2551,7 +2752,7 @@ class SingleOrderView(SafeAfterMixin, tk.Frame):
             btn = ctk.CTkButton(
                 container, text=display,
                 font=(FONT_FAMILY, _sz(13), "normal"),
-                fg_color=SEG_BG, hover_color="#D8DDE5", text_color=INK3,
+                fg_color=SEG_BG, hover_color="#DADDE1", text_color=INK3,
                 corner_radius=radius, height=38, border_width=0,
                 command=lambda o=opt: v.set(o),
                 **btn_kw,
@@ -4007,8 +4208,8 @@ class TrackingView(SafeAfterMixin, tk.Frame):
         self._filter = fid
         for k, btn in self._filter_btns.items():
             sel = k == fid
-            btn.configure(bg=INK if sel else CARD,
-                          fg="#FFFFFF" if sel else INK2)
+            btn.configure(bg=HILITE if sel else CARD,
+                          fg=HILITE_INK if sel else INK2)
         self._render_rows()
 
     def on_show(self):
@@ -4676,7 +4877,7 @@ class PrintQueueView(tk.Frame):
         btns.pack(side="right", padx=(4, 8))
         TwButton(btns, "開啟 PDF", variant="ghost",
                  command=lambda p=item.get("pdf_path",""):
-                     subprocess.run(["open", p]) if p else None).pack(side="left", padx=(0, 4))
+                     subprocess.run(["open", pdf_for_print(p)]) if p else None).pack(side="left", padx=(0, 4))
         TwButton(btns, "移除", variant="ghost",
                  command=lambda it=item: self._remove(it)).pack(side="left")
 
@@ -4725,7 +4926,7 @@ class PrintQueueView(tk.Frame):
                 out_path = paths[0]
             else:
                 out_path = self._merge_labels_multi(paths)
-            subprocess.run(["open", out_path])
+            subprocess.run(["open", pdf_for_print(out_path)])
             for it in selected_items:
                 try: self.app._staging.remove(it)
                 except ValueError: pass
@@ -4811,7 +5012,7 @@ class ContactsView(tk.Frame):
         # search bar
         sbar = tk.Frame(lcard.body, bg=CARD, height=44)
         sbar.pack(fill="x")
-        tk.Label(sbar, text="🔍", font=F_NORM, bg=CARD, fg=MUTED).pack(side="left", padx=(14, 4), pady=10)
+        LineIcon(sbar, "search", bg=CARD, color=MUTED).pack(side="left", padx=(14, 4), pady=10)
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._refilter())
         se = tk.Entry(sbar, textvariable=self.search_var, font=F_NORM,
@@ -4927,7 +5128,7 @@ class ContactsView(tk.Frame):
                  wraplength=360, justify="left").pack(fill="x")
         if c.get("notes"):
             tag = tk.Label(body, text=c["notes"][:12], font=F_TINY,
-                           bg="#FFE9D8", fg=ACCENT, padx=6, pady=2)
+                           bg=ACCENT2, fg=ACCENT, padx=6, pady=2)
             tag.pack(side="right")
         Hairline(self.list_body).pack(fill="x")
 
@@ -5239,6 +5440,20 @@ class ConfigView(SafeAfterMixin, tk.Frame):
         TwButton(ba3, "套用並重新啟動", variant="primary",
                  command=self._apply_font_scale).pack(side="left")
 
+        # Print card
+        ptc = Card(wrap, padding=22); ptc.pack(fill="x", pady=(0, 14))
+        Kicker(ptc.body, "列印設定").pack(anchor="w", pady=(0, 12))
+        po_cell = tk.Frame(ptc.body, bg=CARD); po_cell.pack(fill="x")
+        field_label(po_cell, "託運單往下移動（公釐）",
+                    hint="印出來太靠上就調大、太靠下就調小；0 = 不移動").pack(fill="x", pady=(0, 6))
+        self.print_offset_var = tk.StringVar(value=f"{get_print_offset_mm():g}")
+        FieldEntry(po_cell, textvariable=self.print_offset_var, mono=True).pack(fill="x")
+        ba_p = tk.Frame(ptc.body, bg=CARD); ba_p.pack(fill="x", pady=(14, 0))
+        TwButton(ba_p, "儲存列印設定", variant="primary",
+                 command=self._save_print_offset).pack(side="left")
+        self._print_offset_msg = tk.Label(ba_p, text="", font=F_SMALL, bg=CARD, fg=OK)
+        self._print_offset_msg.pack(side="left", padx=(12, 0))
+
         self.maximized_var = tk.BooleanVar()
 
         # ── web login card ────────────────────────────────────────────────────
@@ -5526,6 +5741,22 @@ class ConfigView(SafeAfterMixin, tk.Frame):
         cfg = load_cfg()
         cfg["start_maximized"] = bool(self.maximized_var.get())
         save_cfg(cfg)
+
+    def _save_print_offset(self):
+        raw = self.print_offset_var.get().strip().replace("公釐", "").replace("mm", "")
+        try:
+            mm = float(raw or 0)
+        except ValueError:
+            self._print_offset_msg.config(text="請輸入數字，例如 10", fg=ERR)
+            return
+        if not -30 <= mm <= 30:
+            self._print_offset_msg.config(text="範圍是 -30 到 30 公釐", fg=ERR)
+            return
+        cfg = load_cfg()
+        cfg["print_offset_mm"] = mm
+        save_cfg(cfg)
+        self.print_offset_var.set(f"{mm:g}")
+        self._print_offset_msg.config(text="已儲存，下次列印生效", fg=OK)
 
     def _apply_font_scale(self):
         label = self.fs_var.get()
@@ -6627,7 +6858,7 @@ class ContactPickerDialog(tk.Toplevel):
 
         sbar = tk.Frame(wrap, bg=CARD, highlightbackground=HAIR, highlightthickness=1)
         sbar.pack(fill="x", pady=(0, 12))
-        tk.Label(sbar, text="🔍", bg=CARD, fg=MUTED, font=F_NORM).pack(side="left", padx=(10, 4), pady=8)
+        LineIcon(sbar, "search", bg=CARD, color=MUTED).pack(side="left", padx=(10, 4), pady=8)
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._refresh())
         tk.Entry(sbar, textvariable=self.search_var, font=F_NORM,
@@ -6715,8 +6946,7 @@ class ContactSkipPickerDialog(tk.Toplevel):
         # 搜尋
         sbar = tk.Frame(wrap, bg=CARD, highlightbackground=HAIR, highlightthickness=1)
         sbar.pack(fill="x", pady=(0, 10))
-        tk.Label(sbar, text="🔍", bg=CARD, fg=MUTED,
-                 font=F_NORM).pack(side="left", padx=(10, 4), pady=8)
+        LineIcon(sbar, "search", bg=CARD, color=MUTED).pack(side="left", padx=(10, 4), pady=8)
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._refresh())
         tk.Entry(sbar, textvariable=self.search_var, font=F_NORM,
@@ -6836,8 +7066,7 @@ class MultiContactPickerDialog(tk.Toplevel):
 
         sbar = tk.Frame(ctrl, bg=CARD, highlightbackground=HAIR, highlightthickness=1)
         sbar.pack(side="left", fill="x", expand=True)
-        tk.Label(sbar, text="🔍", bg=CARD, fg=MUTED,
-                 font=F_NORM).pack(side="left", padx=(10, 4), pady=8)
+        LineIcon(sbar, "search", bg=CARD, color=MUTED).pack(side="left", padx=(10, 4), pady=8)
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._refresh())
         self._search_entry = tk.Entry(sbar, textvariable=self.search_var,
@@ -7045,9 +7274,32 @@ class EpbUnlockDialog(tk.Toplevel):
 
 # ─── entry ────────────────────────────────────────────────────────────────────
 
+def _ensure_output_dir():
+    """App 版：啟動時確保託運單資料夾存在（預設為桌面的「黑貓宅配」）。"""
+    try:
+        Path(get_output_dir()).mkdir(parents=True, exist_ok=True)
+    except Exception as ex:
+        print(f"[WARN] 無法建立託運單資料夾：{ex}", file=sys.stderr, flush=True)
+
+
+def _redirect_output_to_log():
+    """打包版沒有終端機：把 stdout/stderr 寫到 ~/Library/Logs，出問題時才有東西可回報。"""
+    try:
+        _LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        f = open(_LOG_FILE, "w", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = f
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 啟動黑貓工具 v{VERSION}（App 版）")
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    if _FROZEN:
+        _redirect_output_to_log()
     ctk.set_appearance_mode("light")
     ctk.set_default_color_theme("blue")
     _ensure_data_dir()
+    if _FROZEN:
+        _ensure_output_dir()
     app = App()
     app.mainloop()

@@ -20,6 +20,10 @@ build/
 dist/
 packaging/dist/
 packaging/dmg_staging/
+packaging/build/
+packaging/.build-venv/
+備份-*/
+TASK-STATE.md
 
 # 設計文件（不進版控）
 黑貓主程式/design_brief.md

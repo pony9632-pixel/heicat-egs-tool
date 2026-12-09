@@ -2,21 +2,21 @@
 
 LIGHT = {
     # 背景層次
-    "PAPER":   "#EEF1F5",
-    "PAPER2":  "#E5E9EF",
+    "PAPER":   "#F1F2F4",
+    "PAPER2":  "#E8EAED",
     "CARD":    "#FFFFFF",
-    "RAIL":    "#E9EDF3",
-    "RAIL2":   "#DBE0E8",
+    "RAIL":    "#E9EBEE",
+    "RAIL2":   "#DCDFE3",
     # 文字
-    "INK":     "#15171C",
-    "INK2":    "#3A4150",
-    "INK3":    "#5F6878",
-    "MUTED":   "#8B94A4",
-    "MUTED2":  "#B8BFC9",
+    "INK":     "#1E1F23",
+    "INK2":    "#3D4047",
+    "INK3":    "#62666F",
+    "MUTED":   "#8C9099",
+    "MUTED2":  "#B9BCC3",
     # 分隔線
-    "HAIR":    "#DCE1EA",
-    "HAIR2":   "#E7EBF2",
-    "HAIR3":   "#F1F4F8",
+    "HAIR":    "#E1E3E6",
+    "HAIR2":   "#EAECEF",
+    "HAIR3":   "#F3F4F6",
     # 品牌（鎖定）
     "ACCENT":  "#D8352B",
     "ACCENT2": "#FBE7E5",
@@ -30,8 +30,8 @@ LIGHT = {
     "INFO":    "#2A6FD4",
     "INFO2":   "#DEE9F8",
     # Input
-    "INPUT_BG":     "#F4F6FA",
-    "INPUT_BORDER": "#DCE1EA",
+    "INPUT_BG":     "#F6F7F8",
+    "INPUT_BORDER": "#E1E3E6",
 }
 
 DARK = {
