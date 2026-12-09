@@ -174,7 +174,7 @@ def _append_build_log(msg: str):
     pass
 
 
-VERSION     = "2.6.10"
+VERSION     = "2.6.11"
 _LOG_FILE   = Path.home() / "Library" / "Logs" / "黑貓宅急便工具" / "啟動診斷.log"
 GITHUB_REPO = "pony9632-pixel/heicat-egs-tool"
 
