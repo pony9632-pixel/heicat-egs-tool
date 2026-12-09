@@ -42,7 +42,12 @@ _APP_SUPPORT_DIR  = Path.home() / "Library" / "Application Support" / "黑貓宅
 _LEGACY_DATA_DIR  = Path.home() / "黑貓資料庫"       # 源碼版的預設資料夾
 # 打包版不能把 .datapath 寫進 .app 內（會破壞簽章，更新換 bundle 時也會遺失）
 _DATAPATH_FILE    = (_APP_SUPPORT_DIR if _FROZEN else Path(__file__).parent) / ".datapath"
-_DEFAULT_DATA_DIR = _APP_SUPPORT_DIR if _FROZEN else _LEGACY_DATA_DIR
+# App 版：使用者看得到的東西都集中在桌面「黑貓宅配」——託運單 PDF 在裡面，
+# 設定與通訊錄在裡面的「黑貓資料庫」。備份或換電腦時整個資料夾帶走即可。
+_APP_HOME_DIR     = Path.home() / "Desktop" / "黑貓宅配"
+_DEFAULT_DATA_DIR = _APP_HOME_DIR / "黑貓資料庫" if _FROZEN else _LEGACY_DATA_DIR
+_DATA_FILES       = ("config.yaml", "contacts.json", "tracking.json",
+                     "deleted_obts.json", "epb_transfer_log.json")
 _APP_DIR          = Path(__file__).parent   # 程式目錄（舊檔案位置）
 
 def get_data_dir() -> Path:
@@ -69,15 +74,24 @@ def set_data_dir(new_path: str):
 
 def _ensure_data_dir():
     """On first run: create the data folder and migrate old files next to the app."""
-    # 從源碼版換成 .app 的使用者：第一次啟動時若舊的預設資料夾（~/黑貓資料庫）已有設定，
-    # 就直接沿用它，不必重填客戶代號與通訊錄。只判斷一次，之後以 .datapath 為準。
-    if _FROZEN and not _DATAPATH_FILE.exists():
+    # App 版、使用者沒自訂資料庫位置、桌面的資料庫還沒有設定檔時：
+    # 把舊位置的資料「複製」過來（不搬走，舊的 .command 版照常能用），不必重填客戶代號與通訊錄。
+    # 舊位置依序找：早期 App 版用的 Application Support、終端機安裝版預設的 ~/黑貓資料庫。
+    if (_FROZEN and not _DATAPATH_FILE.exists()
+            and not (_DEFAULT_DATA_DIR / "config.yaml").exists()):
         try:
-            if ((_LEGACY_DATA_DIR / "config.yaml").exists()
-                    and not (_APP_SUPPORT_DIR / "config.yaml").exists()):
-                set_data_dir(str(_LEGACY_DATA_DIR))
-        except Exception:
-            pass
+            import shutil
+            for src_dir in (_APP_SUPPORT_DIR, _LEGACY_DATA_DIR):
+                if not (src_dir / "config.yaml").exists():
+                    continue
+                _DEFAULT_DATA_DIR.mkdir(parents=True, exist_ok=True)
+                for name in _DATA_FILES:
+                    src, dst = src_dir / name, _DEFAULT_DATA_DIR / name
+                    if src.exists() and not dst.exists():
+                        shutil.copy2(str(src), str(dst))
+                break
+        except Exception as ex:
+            print(f"[WARN] 舊資料複製失敗：{ex}", file=sys.stderr, flush=True)
     data_dir = get_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
     # migrate files that used to sit next to the app
@@ -111,9 +125,7 @@ def _epb_log_path()          -> Path: return get_data_dir() / "epb_transfer_log.
 
 # 託運單 PDF 的預設存放處。App 版放桌面「黑貓宅配」，第一次啟動就建好，同事一眼找得到；
 # 源碼版維持原本的 ~/黑貓單號。使用者在「設定」另選資料夾時以設定為準。
-_DEFAULT_OUTPUT_DIR = str(
-    Path.home() / "Desktop" / "黑貓宅配" if _FROZEN else Path.home() / "黑貓單號"
-)
+_DEFAULT_OUTPUT_DIR = str(_APP_HOME_DIR if _FROZEN else Path.home() / "黑貓單號")
 
 def get_output_dir() -> str:
     """Return the PDF output directory, preferring the user-configured path."""
