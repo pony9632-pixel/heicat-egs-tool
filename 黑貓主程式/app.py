@@ -22,6 +22,9 @@ from tkinter import filedialog, font as _tkfont, messagebox, scrolledtext, ttk
 import customtkinter as ctk
 
 import yaml
+# pbpaste/pbcopy 依語系決定編碼；從 Finder 開的 .app 沒有 LANG，中文會變成 Big5 → 亂碼。
+# 一律強制 UTF-8。
+_PB_ENV = {**os.environ, "LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8"}
 from theme import LIGHT as T
 import tokens as TOK
 
@@ -1494,13 +1497,13 @@ class App(SafeAfterMixin, tk.Tk):
 
         def _pb_paste():
             try:
-                return _sp.run(["pbpaste"], capture_output=True, timeout=2).stdout.decode("utf-8", errors="replace")
+                return _sp.run(["pbpaste"], capture_output=True, timeout=2, env=_PB_ENV).stdout.decode("utf-8", errors="replace")
             except Exception:
                 return ""
 
         def _pb_copy(text):
             try:
-                _sp.run(["pbcopy"], input=text.encode("utf-8"), timeout=2)
+                _sp.run(["pbcopy"], input=text.encode("utf-8"), timeout=2, env=_PB_ENV)
             except Exception:
                 pass
 
@@ -2922,7 +2925,7 @@ class SingleOrderView(SafeAfterMixin, tk.Frame):
             try:
                 import subprocess as _sp
                 return _sp.run(
-                    ["pbpaste"], capture_output=True, timeout=2
+                    ["pbpaste"], capture_output=True, timeout=2, env=_PB_ENV
                 ).stdout.decode("utf-8", errors="replace")
             except Exception:
                 pass
@@ -6352,6 +6355,8 @@ class ContactDialog(tk.Toplevel):
         # 欄位 grid（記錄 widget refs 以便 hide/show）
         grid = tk.Frame(wrap, bg=PAPER)
         grid.pack(fill="x")
+        # 欄位要撐滿寬度：FieldEntry 內層關了 propagate，沒給 weight/minsize 會縮成一小格
+        grid.columnconfigure(0, weight=1, minsize=420)
         self._field_widgets = {}
         for i, (key, label) in enumerate(CONTACT_FIELDS):
             lbl = field_label(grid, label.replace(" *", ""),
